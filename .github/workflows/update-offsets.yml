@@ -1,0 +1,91 @@
+name: Refresh Roblox offsets
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: refresh-roblox-offsets
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and validate current client layout
+        run: |
+          python - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          MAX_BYTES = 2 * 1024 * 1024
+          REQUIRED = {'Instance', 'DataModel', 'FakeDataModel', 'BasePart',
+                      'Primitive', 'Camera', 'GuiObject', 'GuiBase2D', 'Misc',
+                      'Player', 'Workspace'}
+          SOURCES = (
+              'https://nonamemacro.app/mirrors/offsets/offsets.json',
+              'https://getvexor.fyi/offsets.json',
+              'https://vacapi.blockyai.codes/offsets.json',
+          )
+
+          def download(url):
+              request = Request(url, headers={'User-Agent': 'TDM-offsets-mirror/1.0'})
+              with urlopen(request, timeout=12) as response:
+                  if response.status != 200:
+                      raise ValueError('HTTP status')
+                  data = response.read(MAX_BYTES + 1)
+              if len(data) > MAX_BYTES:
+                  raise ValueError('Response too large')
+              return json.loads(data)
+
+          def normalize(document):
+              if document.get('schema') == 'vac.public-offsets.v1':
+                  sections = {
+                      name: {key: int(value, 16) if isinstance(value, str)
+                             and re.fullmatch(r'0[xX][0-9a-fA-F]+', value) else value
+                             for key, value in fields.items()}
+                      for name, fields in document['Offsets'].items()
+                  }
+                  return {'Roblox Version': document['version'], 'Offsets': sections}
+              return document
+
+          expected = download('https://clientsettings.roblox.com/v2/client-version/WindowsPlayer')['clientVersionUpload']
+          if not re.fullmatch(r'version-[0-9a-f]{16,40}', expected):
+              raise ValueError('Invalid current Roblox version')
+          document = None
+          for source in SOURCES:
+              try:
+                  candidate = normalize(download(source))
+                  sections = candidate['Offsets']
+                  if candidate['Roblox Version'] != expected:
+                      raise ValueError('Source has a different Roblox version')
+                  if not REQUIRED.issubset(sections) or any(not sections[name] for name in REQUIRED):
+                      raise ValueError('Missing required offset sections')
+                  if any(not isinstance(fields, dict) or any(type(value) is not int or value < 0
+                         for value in fields.values()) for fields in sections.values()):
+                      raise ValueError('Invalid offset values')
+                  document = candidate
+                  print('Validated', expected, 'from', source)
+                  break
+              except (OSError, KeyError, TypeError, ValueError) as error:
+                  print('Skipping', source, type(error).__name__)
+          if document is None:
+              raise RuntimeError('No validated current offset source')
+          body = json.dumps(document, separators=(',', ':')) + '\n'
+          Path('offsets.json').write_text(body, encoding='utf-8')
+          archive = Path(expected)
+          archive.mkdir(exist_ok=True)
+          (archive / 'offsets.json').write_text(body, encoding='utf-8')
+          PY
+      - name: Commit validated changes
+        run: |
+          git add -- offsets.json 'version-*/offsets.json'
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Refresh Roblox offsets'
+          git push
